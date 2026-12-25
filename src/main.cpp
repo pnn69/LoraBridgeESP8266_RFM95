@@ -583,74 +583,183 @@ int16_t sendRadioHeadMailboxAck(const String& json) {
   memcpy(raw + 4, json.c_str(), json.length());
   return radio.transmit(raw, json.length() + 4);
 }
+
+
 void receiveLoRa() {
   if (otaInProgress || !radioReady) return;
+
   uint8_t raw[256] = {0};
+
   int16_t result = radio.receive(raw, sizeof(raw) - 1, LORA_RX_TIMEOUT_MS);
+
   if (result == RADIOLIB_ERR_RX_TIMEOUT) return;
+
   if (result != RADIOLIB_ERR_NONE) {
-    debug("[RX] Error: " + String(result)); return;
+    debug("[RX] Error: " + String(result));
+    return;
   }
+
   size_t rawLen = radio.getPacketLength();
+
   if (rawLen == 0 || rawLen >= sizeof(raw)) {
-    debug("[RX] Invalid packet length: " + String(rawLen)); return;
+    debug("[RX] Invalid packet length: " + String(rawLen));
+    return;
   }
+
   debug("[RX] Raw length: " + String(rawLen));
+
+  // Display received bytes as HEX for debugging
   String hex;
   for (size_t i = 0; i < rawLen; ++i) {
-    char buf[5]; snprintf(buf, sizeof(buf), "%02X ", raw[i]); hex += buf;
+    char buf[5];
+    snprintf(buf, sizeof(buf), "%02X ", raw[i]);
+    hex += buf;
   }
   debug("[RX] HEX: " + hex);
+
   float rssi = radio.getRSSI();
   float snr = radio.getSNR();
+
   debug("[RX] RSSI: " + String(rssi) + " SNR: " + String(snr));
-  bool radioHeadMailbox = rawLen >= 5 && raw[0] == 0xFF &&
-      raw[1] == 0xFF && raw[2] == 0x00 && raw[3] == 0x00 && raw[4] == '{';
+
+  // Detect optional RadioHead mailbox header
+  bool radioHeadMailbox =
+      rawLen >= 5 &&
+      raw[0] == 0xFF &&
+      raw[1] == 0xFF &&
+      raw[2] == 0x00 &&
+      raw[3] == 0x00;
+
   size_t jsonOffset = radioHeadMailbox ? 4 : 0;
+
+  // Skip leading whitespace
+  while (jsonOffset < rawLen &&
+         (raw[jsonOffset] == ' ' ||
+          raw[jsonOffset] == '\r' ||
+          raw[jsonOffset] == '\n' ||
+          raw[jsonOffset] == '\t')) {
+    jsonOffset++;
+  }
+
+  // Ignore binary packets safely, logging only HEX
+  if (jsonOffset >= rawLen || raw[jsonOffset] != '{') {
+    String binaryHex;
+
+    for (size_t i = 0; i < rawLen; i++) {
+      char buf[3];
+      snprintf(buf, sizeof(buf), "%02X", raw[i]);
+      binaryHex += buf;
+    }
+
+    logRadioEvent("RX", binaryHex, rssi, snr, "Binary packet HEX");
+
+    debug("[RX] Binary packet ignored");
+    return;
+  }
+
+  // Check JSON packet length
+  size_t jsonLen = rawLen - jsonOffset;
+
+  if (jsonLen == 0 || jsonLen > MAX_LORA_PACKET) {
+    debug("[RX] Empty or oversized packet");
+    return;
+  }
+
+  // Build packet string
   raw[rawLen] = 0;
-  String packet = String((char*)(raw + jsonOffset));
-  if (!packet.length() || packet.length() > MAX_LORA_PACKET) {
-    debug("[RX] Empty or oversized packet"); return;
+
+  String packet;
+  packet.reserve(jsonLen);
+
+  for (size_t i = jsonOffset; i < rawLen; i++) {
+    packet += (char)raw[i];
   }
-  if (radioHeadMailbox) debug("[MAILBOX] RadioHead header removed");
+
+  if (radioHeadMailbox) {
+    debug("[MAILBOX] RadioHead header removed");
+  }
+
   debug("[RX] " + packet);
-  int rxEntry = logRadioEvent("RX", packet, rssi, snr,
-                               radioHeadMailbox ? "RadioHead frame" : "LoRa JSON");
+
+  int rxEntry = logRadioEvent(
+      "RX",
+      packet,
+      rssi,
+      snr,
+      radioHeadMailbox ? "RadioHead frame" : "LoRa JSON"
+  );
+
+  // Parse JSON
   JsonDocument doc;
+
   if (deserializeJson(doc, packet)) {
-    debug("[RX] Invalid JSON"); setDetail(rxEntry, "Invalid JSON"); return;
+    debug("[RX] Invalid JSON");
+    setDetail(rxEntry, "Invalid JSON");
+    return;
   }
+
+  // ACK processing
   const char* type = doc["type"];
+
   if (type && !strcmp(type, "ack")) {
-    processAck(doc, packet, rxEntry); return;
+    processAck(doc, packet, rxEntry);
+    return;
   }
+
+  // Heartbeat processing
   if (type && !strcmp(type, "heartbeat")) {
     const char* node = doc["node"];
     const char* status = doc["status"];
-    if (!validNodeName(node) || !status || strcmp(status, "online")) return;
+
+    if (!validNodeName(node) || !status ||
+        strcmp(status, "online")) return;
+
     String topic = String(TOPIC_RX_PREFIX) + node;
-    bool ok = mqtt.connected() && mqtt.publish(topic.c_str(), packet.c_str(), false);
+
+    bool ok = mqtt.connected() &&
+              mqtt.publish(topic.c_str(), packet.c_str(), false);
+
     setMqttStatus(rxEntry, ok ? "published" : "failed/offline");
     return;
   }
+
+  // Mesh command processing
   if (doc["cmd"].is<const char*>()) {
     const char* destination = doc["to"];
     const char* origin = doc["origin"];
-    if (destination && origin && !strcmp(destination, "bridge") &&
+
+    if (destination && origin &&
+        !strcmp(destination, "bridge") &&
         !strcmp(origin, "mailbox")) {
-      processMailboxMessage(doc, radioHeadMailbox, rxEntry); return;
+      processMailboxMessage(doc, radioHeadMailbox, rxEntry);
+      return;
     }
+
     if (!validNodeName(destination)) return;
-    debug("[MESH] Command ignored by bridge; destination: " + String(destination));
+
+    debug("[MESH] Command ignored by bridge; destination: " +
+          String(destination));
+
     setDetail(rxEntry, "Mesh command ignored");
     return;
   }
+
+  // Normal message processing
   const char* node = doc["from"];
+
   if (!validNodeName(node)) return;
+
   String topic = String(TOPIC_RX_PREFIX) + node;
-  bool ok = mqtt.connected() && mqtt.publish(topic.c_str(), packet.c_str(), false);
+
+  bool ok = mqtt.connected() &&
+            mqtt.publish(topic.c_str(), packet.c_str(), false);
+
   setMqttStatus(rxEntry, ok ? "published" : "failed/offline");
 }
+
+
+
+
 void setup() {
   Serial.begin(115200);
   delay(1500);
